@@ -203,17 +203,16 @@ public sealed class GitHubRepositoriesReleasesUtil : IGitHubRepositoriesReleases
     public async ValueTask<List<string>> DownloadAllLatestReleaseAssets(string owner, string repo, string downloadDirectory,
         CancellationToken cancellationToken = default)
     {
-        var downloadedPaths = new List<string>();
-
         try
         {
             Release? release = await GetLatestNonDraftRelease(owner, repo, cancellationToken);
             if (release?.Assets == null || release.Assets.Count == 0)
             {
                 _logger.LogWarning("Latest release has no assets.");
-                return downloadedPaths;
+                return [];
             }
 
+            var downloadedPaths = new List<string>(release.Assets.Count);
             foreach (ReleaseAsset asset in release.Assets)
             {
                 string? path = await DownloadAsset(asset, downloadDirectory, cancellationToken);
@@ -281,14 +280,14 @@ public sealed class GitHubRepositoriesReleasesUtil : IGitHubRepositoriesReleases
         GitHubOpenApiClient client = await _gitHubOpenApiClientUtil.Get(cancellationToken)
                                                                    .NoSync();
 
-        var releases = new List<Release>();
+        List<Release>? releases = null;
         var page = 1;
         const int perPage = 100;
 
+        var endpoint = client.Repos[owner][repo].Releases;
         while (true)
         {
-            List<Release>? pageOfReleases = await client.Repos[owner][repo]
-                .Releases.GetAsync(requestConfiguration =>
+            List<Release>? pageOfReleases = await endpoint.GetAsync(requestConfiguration =>
                 {
                     requestConfiguration.QueryParameters.Page = page;
                     requestConfiguration.QueryParameters.PerPage = perPage;
@@ -297,7 +296,8 @@ public sealed class GitHubRepositoriesReleasesUtil : IGitHubRepositoriesReleases
             if (pageOfReleases == null || pageOfReleases.Count == 0)
                 break;
 
-            releases.AddRange(pageOfReleases);
+            if (releases == null) releases = pageOfReleases;
+            else releases.AddRange(pageOfReleases);
 
             if (pageOfReleases.Count < perPage)
                 break;
@@ -305,8 +305,8 @@ public sealed class GitHubRepositoriesReleasesUtil : IGitHubRepositoriesReleases
             page++;
         }
 
-        _logger.LogInformation("Retrieved {Count} releases for '{Repo}'", releases.Count, repo);
-        return releases;
+        _logger.LogInformation("Retrieved {Count} releases for '{Repo}'", releases?.Count ?? 0, repo);
+        return releases ?? [];
     }
 
     private async ValueTask<Release?> GetLatestNonDraftRelease(string owner, string repo, CancellationToken cancellationToken = default)

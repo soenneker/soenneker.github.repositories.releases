@@ -1,17 +1,18 @@
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+using Microsoft.Kiota.Abstractions;
 using Soenneker.Extensions.Configuration;
 using Soenneker.Extensions.Task;
 using Soenneker.Extensions.ValueTask;
 using Soenneker.GitHub.ClientUtil.Abstract;
 using Soenneker.GitHub.OpenApiClient;
+using Soenneker.GitHub.OpenApiClient.Repos.Item.Item.Releases;
 using Soenneker.GitHub.OpenApiClient.Models;
 using Soenneker.GitHub.Repositories.Releases.Abstract;
 using Soenneker.GitHub.Repositories.Tags.Abstract;
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Threading;
@@ -55,11 +56,11 @@ public sealed class GitHubRepositoriesReleasesUtil : IGitHubRepositoriesReleases
             {
                 await _tagsUtil.Create(owner, repo, tagName, cancellationToken)
                                .NoSync();
-                _logger.LogInformation("Tag '{TagName}' created successfully.", tagName);
+                GitHubRepositoriesReleasesLog.CreatedTag(_logger, tagName, null);
             }
             else
             {
-                _logger.LogInformation("Tag '{TagName}' already exists. Skipping tag creation.", tagName);
+                GitHubRepositoriesReleasesLog.ExistingTag(_logger, tagName, null);
             }
 
             GitHubOpenApiClient client = await _gitHubOpenApiClientUtil.Get(cancellationToken)
@@ -81,11 +82,11 @@ public sealed class GitHubRepositoriesReleasesUtil : IGitHubRepositoriesReleases
             if (release?.Id == null)
                 throw new InvalidOperationException("GitHub did not return the created release or its ID.");
 
-            _logger.LogInformation("Release '{ReleaseName}' created successfully.", release.Name);
+            GitHubRepositoriesReleasesLog.CreatedRelease(_logger, release.Name, null);
 
             await UploadAsset(owner, repo, release.Id.Value, filePath, cancellationToken)
                 .NoSync();
-            _logger.LogInformation("Executable '{FileName}' uploaded successfully.", Path.GetFileName(filePath));
+            GitHubRepositoriesReleasesLog.UploadedFile(_logger, Path.GetFileName(filePath), null);
         }
         catch (Exception ex)
         {
@@ -104,7 +105,7 @@ public sealed class GitHubRepositoriesReleasesUtil : IGitHubRepositoriesReleases
             throw new FileNotFoundException("Upload file not found.", filePath);
         }
 
-        _logger.LogInformation("UploadAsset: Starting upload for file '{FileName}'", Path.GetFileName(filePath));
+        GitHubRepositoriesReleasesLog.Upload(_logger, Path.GetFileName(filePath), null);
 
         cancellationToken.ThrowIfCancellationRequested();
         await using FileStream fileStream = _fileUtil.OpenRead(filePath);
@@ -132,7 +133,7 @@ public sealed class GitHubRepositoriesReleasesUtil : IGitHubRepositoriesReleases
             response.EnsureSuccessStatusCode();
         }
 
-        _logger.LogInformation("UploadAsset: Upload successful for '{FileName}'", Path.GetFileName(filePath));
+        GitHubRepositoriesReleasesLog.Uploaded(_logger, Path.GetFileName(filePath), null);
     }
 
     public async ValueTask Delete(string owner, string repo, string tagName, bool deleteTag = true, CancellationToken cancellationToken = default)
@@ -154,7 +155,7 @@ public sealed class GitHubRepositoriesReleasesUtil : IGitHubRepositoriesReleases
                         .Releases[releaseId]
                         .DeleteAsync(cancellationToken: cancellationToken)
                         .NoSync();
-            _logger.LogInformation("Release with tag '{TagName}' deleted.", tagName);
+            GitHubRepositoriesReleasesLog.DeleteRelease(_logger, tagName, null);
 
             if (deleteTag)
             {
@@ -164,7 +165,7 @@ public sealed class GitHubRepositoriesReleasesUtil : IGitHubRepositoriesReleases
                 {
                     await _tagsUtil.Delete(owner, repo, tagName, cancellationToken)
                                    .NoSync();
-                    _logger.LogInformation("Tag '{TagName}' deleted.", tagName);
+                    GitHubRepositoriesReleasesLog.DeletedTag(_logger, tagName, null);
                 }
             }
         }
@@ -191,7 +192,7 @@ public sealed class GitHubRepositoriesReleasesUtil : IGitHubRepositoriesReleases
                     .NoSync();
             }
 
-            _logger.LogInformation("Deleted {Count} releases for repository '{Repo}'", releases.Count, repo);
+            GitHubRepositoriesReleasesLog.DeletedReleases(_logger, releases.Count, repo, null);
         }
         catch (Exception ex)
         {
@@ -241,8 +242,27 @@ public sealed class GitHubRepositoriesReleasesUtil : IGitHubRepositoriesReleases
                 return null;
             }
 
-            ReleaseAsset? asset = release.Assets.FirstOrDefault(a =>
-                a.Name != null && nameContains.All(part => a.Name.Contains(part, StringComparison.OrdinalIgnoreCase)));
+            ReleaseAsset? asset = null;
+            foreach (ReleaseAsset candidate in release.Assets)
+            {
+                if (candidate.Name is null)
+                    continue;
+
+                bool matches = true;
+                foreach (string part in nameContains)
+                {
+                    if (candidate.Name.Contains(part, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    matches = false;
+                    break;
+                }
+
+                if (!matches)
+                    continue;
+
+                asset = candidate;
+                break;
+            }
 
             if (asset == null)
             {
@@ -261,17 +281,14 @@ public sealed class GitHubRepositoriesReleasesUtil : IGitHubRepositoriesReleases
 
     public async ValueTask<Release?> Get(string owner, string repo, string tagName, CancellationToken cancellationToken = default)
     {
-        IReadOnlyList<Release> releases = await GetAll(owner, repo, cancellationToken)
-            .NoSync();
-        Release? release = releases.FirstOrDefault(r => r.TagName == tagName);
-
+        Release? release = await FindRelease(owner, repo, tagName, latest: false, cancellationToken).NoSync();
         if (release == null)
         {
             _logger.LogWarning("No release for tag '{TagName}'", tagName);
             return null;
         }
 
-        _logger.LogInformation("Found release '{ReleaseName}' with tag '{TagName}'", release.Name, tagName);
+        GitHubRepositoriesReleasesLog.Found(_logger, release.Name, tagName, null);
         return release;
     }
 
@@ -285,13 +302,15 @@ public sealed class GitHubRepositoriesReleasesUtil : IGitHubRepositoriesReleases
         const int perPage = 100;
 
         var endpoint = client.Repos[owner][repo].Releases;
+        Action<RequestConfiguration<ReleasesRequestBuilder.ReleasesRequestBuilderGetQueryParameters>> configurePage = config =>
+        {
+            config.QueryParameters.Page = page;
+            config.QueryParameters.PerPage = perPage;
+        };
+
         while (true)
         {
-            List<Release>? pageOfReleases = await endpoint.GetAsync(requestConfiguration =>
-                {
-                    requestConfiguration.QueryParameters.Page = page;
-                    requestConfiguration.QueryParameters.PerPage = perPage;
-                }, cancellationToken).NoSync();
+            List<Release>? pageOfReleases = await endpoint.GetAsync(configurePage, cancellationToken).NoSync();
 
             if (pageOfReleases == null || pageOfReleases.Count == 0)
                 break;
@@ -305,18 +324,48 @@ public sealed class GitHubRepositoriesReleasesUtil : IGitHubRepositoriesReleases
             page++;
         }
 
-        _logger.LogInformation("Retrieved {Count} releases for '{Repo}'", releases?.Count ?? 0, repo);
+        GitHubRepositoriesReleasesLog.Retrieved(_logger, releases?.Count ?? 0, repo, null);
         return releases ?? [];
     }
 
-    private async ValueTask<Release?> GetLatestNonDraftRelease(string owner, string repo, CancellationToken cancellationToken = default)
-    {
-        IReadOnlyList<Release> releases = await GetAll(owner, repo, cancellationToken)
-            .NoSync();
+    private ValueTask<Release?> GetLatestNonDraftRelease(string owner, string repo, CancellationToken cancellationToken) =>
+        FindRelease(owner, repo, null, latest: true, cancellationToken);
 
-        return releases.Where(r => !r.Draft.GetValueOrDefault(false))
-                       .OrderByDescending(r => r.CreatedAt)
-                       .FirstOrDefault();
+    private async ValueTask<Release?> FindRelease(string owner, string repo, string? tagName, bool latest, CancellationToken cancellationToken)
+    {
+        GitHubOpenApiClient client = await _gitHubOpenApiClientUtil.Get(cancellationToken).NoSync();
+        var endpoint = client.Repos[owner][repo].Releases;
+        Release? best = null;
+        var page = 1;
+        const int perPage = 100;
+        Action<RequestConfiguration<ReleasesRequestBuilder.ReleasesRequestBuilderGetQueryParameters>> configurePage = config =>
+        {
+            config.QueryParameters.Page = page;
+            config.QueryParameters.PerPage = perPage;
+        };
+
+        while (true)
+        {
+            List<Release>? releases = await endpoint.GetAsync(configurePage, cancellationToken).NoSync();
+            if (releases is null)
+                return best;
+
+            foreach (Release candidate in releases)
+            {
+                if (!latest)
+                {
+                    if (candidate.TagName == tagName)
+                        return candidate;
+                }
+                else if (!candidate.Draft.GetValueOrDefault() && (best is null || Nullable.Compare(candidate.CreatedAt, best.CreatedAt) > 0))
+                    best = candidate;
+            }
+
+            if (releases.Count < perPage)
+                return best;
+
+            page++;
+        }
     }
 
     private async ValueTask<string?> DownloadAsset(ReleaseAsset asset, string downloadDirectory, CancellationToken cancellationToken = default)
@@ -335,7 +384,7 @@ public sealed class GitHubRepositoriesReleasesUtil : IGitHubRepositoriesReleases
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         request.Headers.UserAgent.ParseAdd(Guid.NewGuid().ToString());
 
-        _logger.LogInformation("Downloading asset '{Name}' from {Url}", asset.Name, downloadUrl);
+        GitHubRepositoriesReleasesLog.Download(_logger, asset.Name, downloadUrl, null);
 
         using HttpResponseMessage response = await httpClient.SendAsync(request, cancellationToken);
         if (!response.IsSuccessStatusCode)
@@ -348,7 +397,7 @@ public sealed class GitHubRepositoriesReleasesUtil : IGitHubRepositoriesReleases
         await using var fs = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.None);
         await response.Content.CopyToAsync(fs, cancellationToken);
 
-        _logger.LogInformation("Saved asset to {Path}", filePath);
+        GitHubRepositoriesReleasesLog.Saved(_logger, filePath, null);
         return filePath;
     }
 }
